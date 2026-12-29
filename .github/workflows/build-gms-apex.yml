@@ -1,0 +1,199 @@
+name: Build & Release Avium GMS APEX
+
+on:
+  workflow_dispatch:
+    inputs:
+      gms_source:
+        description: 'GMS source mode (git | tarball_url)'
+        required: true
+        default: 'git'
+        type: choice
+        options:
+          - git
+          - tarball_url
+      gms_repo:
+        description: 'GMS git repository (owner/repo) when gms_source=git'
+        required: false
+        default: 'AviumUI/proprietary_vendor_pixel_gms'
+        type: string
+      gms_ref:
+        description: 'GMS git branch/tag/commit when gms_source=git'
+        required: false
+        default: 'avium-17.2'
+        type: string
+      gms_tarball_url:
+        description: 'Direct tarball URL (.tar.zst/.tar.gz/.tar.xz) when gms_source=tarball_url'
+        required: false
+        default: ''
+        type: string
+      channel:
+        description: 'Channel label (e.g. cp4a, bp4a)'
+        required: true
+        default: 'cp4a'
+        type: string
+      version_code:
+        description: 'Integer APEX versionCode (> 1; leave empty for YYYYMMDD)'
+        required: false
+        default: ''
+        type: string
+      package:
+        description: 'APEX targets to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - core
+          - apps
+      fs_type:
+        description: 'APEX payload filesystem'
+        required: true
+        default: 'ext4'
+        type: choice
+        options:
+          - ext4
+          - erofs
+      changelog:
+        description: 'Release notes / changelog'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Publish to GitHub Releases (latest)'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout avium_gms_apex
+        uses: actions/checkout@v4
+
+      - name: Install host utilities (zstd, jq, openjdk-21)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd jq openjdk-21-jre-headless
+
+      - name: Download standalone AOSP APEX tools bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .cache
+          gh release download tools-v1 -R "${{ github.repository }}" -p "gms-apex-tools-linux-x86_64.tar.zst" -D .cache
+          tar --zstd -xf .cache/gms-apex-tools-linux-x86_64.tar.zst -C .cache
+          rm -f .cache/gms-apex-tools-linux-x86_64.tar.zst
+
+      - name: Prepare signing keys from Secrets
+        env:
+          AVIUM_GMS_AVB_PEM_B64: ${{ secrets.AVIUM_GMS_AVB_PEM_B64 }}
+          AVIUM_GMS_APK_PK8_B64: ${{ secrets.AVIUM_GMS_APK_PK8_B64 }}
+        run: |
+          mkdir -p .keys
+          cp apex/keys/org.avium.gms.avbpubkey .keys/
+          cp apex/keys/org.avium.gms.x509.pem .keys/
+          if [ -z "${AVIUM_GMS_AVB_PEM_B64}" ] || [ -z "${AVIUM_GMS_APK_PK8_B64}" ]; then
+            echo "::error::Missing AVIUM_GMS_AVB_PEM_B64 or AVIUM_GMS_APK_PK8_B64 repository secrets!"
+            exit 1
+          fi
+          printf '%s' "${AVIUM_GMS_AVB_PEM_B64}" | base64 -d > .keys/org.avium.gms.pem
+          printf '%s' "${AVIUM_GMS_APK_PK8_B64}" | base64 -d > .keys/org.avium.gms.pk8
+          chmod 600 .keys/org.avium.gms.pem .keys/org.avium.gms.pk8
+
+      - name: Fetch GMS source (git)
+        if: ${{ inputs.gms_source == 'git' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gms_repo }}
+          ref: ${{ inputs.gms_ref }}
+          token: ${{ secrets.GMS_REPO_TOKEN || github.token }}
+          path: .cache/vendor_pixel_gms
+          fetch-depth: 1
+
+      - name: Fetch GMS source (tarball URL)
+        if: ${{ inputs.gms_source == 'tarball_url' }}
+        run: |
+          if [ -z "${{ inputs.gms_tarball_url }}" ]; then
+            echo "::error::gms_tarball_url is required when gms_source=tarball_url"
+            exit 1
+          fi
+          mkdir -p .cache/vendor_pixel_gms
+          curl -fL --retry 3 -o .cache/gms_src.tar "${{ inputs.gms_tarball_url }}"
+          tar -xf .cache/gms_src.tar -C .cache/vendor_pixel_gms --strip-components=1 || tar -xf .cache/gms_src.tar -C .cache/vendor_pixel_gms
+          rm -f .cache/gms_src.tar
+
+      - name: Compute build metadata
+        id: meta
+        run: |
+          VC="${{ inputs.version_code }}"
+          if [ -z "$VC" ]; then
+            VC="$(date -u +%Y%m%d)"
+          fi
+          VN="${VC}-${{ inputs.channel }}"
+          TAG="v${VN}"
+          echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & sign GMS APEX packages
+        run: |
+          mkdir -p out .tmp
+          export TMPDIR="$PWD/.tmp"
+          ./scripts/build_gms_apex.sh \
+            --gms-dir "$PWD/.cache/vendor_pixel_gms" \
+            --out-dir "$PWD/out" \
+            --version-code "${{ steps.meta.outputs.version_code }}" \
+            --package "${{ inputs.package }}" \
+            --fs-type "${{ inputs.fs_type }}" \
+            --key-dir "$PWD/.keys" \
+            --file-contexts "$PWD/apex/file_contexts" \
+            --tools-dir "$PWD/.cache/gms-apex-tools/bin" \
+            --android-jar "$PWD/.cache/gms-apex-tools/sdk/android.jar" \
+            --framework-res "$PWD/.cache/gms-apex-tools/sdk/framework-res.apk"
+
+          python3 ./scripts/generate_manifest.py \
+            --out-dir "$PWD/out" \
+            --repo "${{ github.repository }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --version-code "${{ steps.meta.outputs.version_code }}" \
+            --version-name "${{ steps.meta.outputs.version_name }}" \
+            --channel "${{ inputs.channel }}" \
+            --fs-type "${{ inputs.fs_type }}" \
+            --changelog "${{ inputs.changelog }}"
+
+          ls -lh out/
+          cat out/manifest.json
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VN="${{ steps.meta.outputs.version_name }}"
+          ASSETS=()
+          for f in org.avium.gms.core.apex org.avium.gms.core.apex.sha256sum org.avium.gms.apps.apex org.avium.gms.apps.apex.sha256sum manifest.json; do
+            [ -f "out/${f}" ] && ASSETS+=("out/${f}")
+          done
+          if gh release view "${TAG}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" -R "${{ github.repository }}" --clobber "${ASSETS[@]}"
+          else
+            gh release create "${TAG}" -R "${{ github.repository }}" \
+              --title "Avium GMS APEX ${VN}" \
+              --notes "${{ inputs.changelog || format('AviumUI installable GMS APEX {0} ({1}).', steps.meta.outputs.version_name, inputs.fs_type) }}" \
+              --latest \
+              "${ASSETS[@]}"
+          fi
+
+      - name: Cleanup private keys
+        if: always()
+        run: rm -rf .keys .tmp
