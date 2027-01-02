@@ -343,8 +343,24 @@ check_keys_and_tools() {
         fi
     done
 
-    if [[ ! -x "${TOOLS_DIR}/apksigner" && ! -x "${TOOLS_DIR}/signapk" ]]; then
-        fail_check "Missing executable apksigner or signapk in ${TOOLS_DIR}"
+    SIGNAPK_JAR=""
+    for cand in         "${AOSP_TOP}/out/host/linux-x86/framework/signapk.jar"         "$(dirname "${TOOLS_DIR}")/framework/signapk.jar"; do
+        if [[ -f "${cand}" ]]; then
+            SIGNAPK_JAR="${cand}"
+            break
+        fi
+    done
+
+    JAVA_BIN="$(command -v java || true)"
+    for cand in         "${AOSP_TOP}/prebuilts/jdk/jdk21/linux-x86/bin/java"         "${AOSP_TOP}/prebuilts/jdk/jdk25/linux-x86/bin/java"         "${AOSP_TOP}/prebuilts/jdk/jdk17/linux-x86/bin/java"; do
+        if [[ -x "${cand}" ]]; then
+            JAVA_BIN="${cand}"
+            break
+        fi
+    done
+
+    if [[ -z "${SIGNAPK_JAR}" && ! -x "${TOOLS_DIR}/apksigner" && ! -x "${TOOLS_DIR}/signapk" ]]; then
+        fail_check "Missing signapk.jar, signapk, or apksigner in ${TOOLS_DIR}"
     fi
 
     if [[ -z "${ANDROID_JAR}" || ! -f "${ANDROID_JAR}" ]]; then
@@ -371,6 +387,74 @@ sign_apk_or_apex() {
     else
         "${TOOLS_DIR}/signapk" "${CERT_X509}" "${CERT_PK8}" "${input_file}" "${output_file}"
     fi
+}
+
+# Sign outer APEX container matching AOSP Soong apex/builder.go:
+# apex_payload.img MUST be stored uncompressed and 16384-byte aligned (divisible
+# by both 4K UFS/F2FS inlinecrypt sectors and 16K page-size kernels), and the
+# container file size must be 4096-byte aligned for LO_FLAGS_DIRECT_IO.
+sign_apex_container() {
+    local input_file="$1"
+    local output_file="$2"
+    local work_dir="$3"
+    local host_lib64
+    host_lib64="$(dirname "${TOOLS_DIR}")/lib64"
+
+    if [[ -n "${SIGNAPK_JAR:-}" && -n "${JAVA_BIN:-}" ]]; then
+        "${JAVA_BIN}" -Djava.library.path="${host_lib64}" -jar "${SIGNAPK_JAR}" \
+            --disable-v1 --align-file-size \
+            "${CERT_X509}" "${CERT_PK8}" "${input_file}" "${output_file}"
+    elif [[ -x "${TOOLS_DIR}/signapk" ]]; then
+        "${TOOLS_DIR}/signapk" --disable-v1 --align-file-size \
+            "${CERT_X509}" "${CERT_PK8}" "${input_file}" "${output_file}"
+    elif [[ -x "${TOOLS_DIR}/apksigner" && -x "${TOOLS_DIR}/zipalign" ]]; then
+        local aligned_apex="${work_dir}/aligned.apex"
+        "${TOOLS_DIR}/zipalign" -f 16384 "${input_file}" "${aligned_apex}"
+        "${TOOLS_DIR}/apksigner" sign \
+            --key "${CERT_PK8}" \
+            --cert "${CERT_X509}" \
+            --alignment-preserved \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "${output_file}" \
+            "${aligned_apex}"
+    else
+        die "Cannot produce 16K-aligned signed APEX: need signapk.jar, signapk, or zipalign+apksigner"
+    fi
+}
+
+verify_apex_alignment() {
+    local apex_file="$1"
+    python3 - "${apex_file}" <<'PYEOF'
+import os, struct, sys, zipfile
+
+apex_path = sys.argv[1]
+size = os.path.getsize(apex_path)
+with zipfile.ZipFile(apex_path, "r") as zf:
+    info = zf.getinfo("apex_payload.img")
+    with open(apex_path, "rb") as f:
+        f.seek(info.header_offset)
+        header = f.read(30)
+        sig, ver, flags, comp, mt, md, crc, csz, usz, nlen, elen = struct.unpack(
+            "<IHHHHHIIIHH", header
+        )
+        assert sig == 0x04034B50, f"Invalid ZIP LFH signature: {sig:#x}"
+        data_offset = info.header_offset + 30 + nlen + elen
+
+if comp != 0:
+    raise SystemExit(f"ERROR: {apex_path}: apex_payload.img must be STORED (comp=0), got {comp}")
+if data_offset % 16384 != 0:
+    raise SystemExit(
+        f"ERROR: {apex_path}: apex_payload.img offset={data_offset} is not 16384-byte aligned "
+        f"(mod 4096={data_offset % 4096}, mod 16384={data_offset % 16384})"
+    )
+print(
+    f"  [OK] alignment verified: apex_payload.img offset={data_offset} "
+    f"(mod4096=0, mod16384=0), file_size={size} (mod4096={size % 4096})"
+)
+PYEOF
 }
 
 compile_rro_apk() {
@@ -558,11 +642,12 @@ MANIFEST
         "${staging_dir}" \
         "${unsigned_apex}"
 
-    # Sign outer APEX container
+    # Align (16K payload boundary) and sign outer APEX container
     mkdir -p "${OUT_DIR}"
     local final_apex="${OUT_DIR}/${out_filename}"
-    log "Signing ${final_apex}..."
-    sign_apk_or_apex "${unsigned_apex}" "${final_apex}"
+    log "Signing and aligning ${final_apex}..."
+    sign_apex_container "${unsigned_apex}" "${final_apex}" "${work_dir}"
+    verify_apex_alignment "${final_apex}"
 
     (
         cd "${OUT_DIR}"
